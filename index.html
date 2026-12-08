@@ -4837,6 +4837,11 @@ renderAll();
 
   const allowed = email => !ALLOWED_EMAILS.length || ALLOWED_EMAILS.map(x=>String(x).toLowerCase()).includes(String(email||'').toLowerCase());
 
+  /* Desktop browsers can refresh the Google token in the background; phones
+     cannot (the popup hangs), so there the refresh happens on the next tap. */
+  function canSilentRefresh(){
+    try{ return window.matchMedia('(pointer:fine)').matches && window.matchMedia('(hover:hover)').matches; }catch(e){ return false; }
+  }
   function initGoogle(){
     if(tc || CLIENT_ID.startsWith('YOUR_') || !window.google || !google.accounts || !google.accounts.oauth2) return;
     tc = google.accounts.oauth2.initTokenClient({client_id:CLIENT_ID, scope:SCOPE, callback:()=>{}});
@@ -4848,15 +4853,21 @@ renderAll();
   function getToken(interactive){
     return new Promise((res, rej)=>{
       if(token && Date.now() < exp - 60000) return res(token);
-      if(!interactive){ needAuth = true; setChip(); return rej(new Error('auth-needed')); }
+      const silentOk = interactive === 'silent' && tc && canSilentRefresh();
+      if(!interactive || (interactive === 'silent' && !silentOk)){ needAuth = true; setChip(); return rej(new Error('auth-needed')); }
       if(!tc) return rej(new Error('no-client'));
+      let done = false;
+      const fail = e=>{ if(done) return; done = true; if(interactive === 'silent'){ needAuth = true; setChip(); } rej(e); };
       tc.callback = r=>{
-        if(r.error) return rej(new Error(r.error));
+        if(done) return;
+        if(r.error) return fail(new Error(r.error));
+        done = true;
         token = r.access_token; exp = Date.now() + r.expires_in*1000; needAuth = false;
         saveToken(); setChip(); res(token);
       };
-      tc.error_callback = e=>rej(new Error((e && e.type) || 'popup'));
-      tc.requestAccessToken({prompt:'', login_hint:user && user.email});
+      tc.error_callback = e=>fail(new Error((e && e.type) || 'popup'));
+      if(interactive === 'silent') setTimeout(()=>fail(new Error('silent-timeout')), 8000);
+      tc.requestAccessToken({prompt: interactive === 'silent' ? 'none' : '', login_hint:user && user.email});
     });
   }
   async function gapi(url, opts, interactive){
@@ -4904,16 +4915,17 @@ renderAll();
     try{
       const snap = buildSnapshot(false);
       const body = JSON.stringify(snap);
-      const id = await fileId(I);
+      const M = I ? true : 'silent';
+      const id = await fileId(M);
       if(id){
         await gapi(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`,
-          {method:'PATCH', body, headers:{'Content-Type':'application/json'}}, I);
+          {method:'PATCH', body, headers:{'Content-Type':'application/json'}}, M);
       }else{
-        const fid = await folderId(I, true);
+        const fid = await folderId(M, true);
         const bd = 'umcx';
         const m = `--${bd}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({name:FILE_NAME, parents:[fid]})}\r\n--${bd}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${bd}--`;
         await gapi('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart',
-          {method:'POST', body:m, headers:{'Content-Type':'multipart/related; boundary='+bd}}, I);
+          {method:'POST', body:m, headers:{'Content-Type':'multipart/related; boundary='+bd}}, M);
       }
       dirty = false; needAuth = false;
       localStorage.setItem(syncKey(), snap.u);
@@ -5074,6 +5086,14 @@ renderAll();
       }
     });
     window.addEventListener('online', ()=>{ if(user && dirty) backup(true); });
+    /* Token expired and changes are waiting: the next tap reconnects Drive (browsers allow the Google popup only from a tap). */
+    let lastTapTry = 0;
+    document.addEventListener('pointerdown', e=>{
+      if(!user || !needAuth || !dirty || busy || Date.now() - lastTapTry < 60000) return;
+      if(e.target.closest && e.target.closest('#loginScreen')) return;
+      lastTapTry = Date.now();
+      backup(false);
+    }, true);
     document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='hidden' && user && dirty) backup(true); });
     window.addEventListener('pagehide', ()=>{ if(user && dirty) backup(true); });
 
